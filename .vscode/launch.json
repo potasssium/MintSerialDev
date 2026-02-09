@@ -1,0 +1,21 @@
+{
+    "configurations": [
+        {
+            "type": "java",
+            "name": "TestCrawler",
+            "request": "launch",
+            "mainClass": "dev.mintserial.Crawling.TestCrawler",
+            "projectName": "mintserial"
+        },
+        {
+            "type": "java",
+            "name": "Spring Boot-MintserialApplication<mintserial>",
+            "request": "launch",
+            "cwd": "${workspaceFolder}",
+            "mainClass": "dev.mintserial.MintserialApplication",
+            "projectName": "mintserial",
+            "args": "",
+            "envFile": "${workspaceFolder}/.env"
+        }
+    ]
+}
