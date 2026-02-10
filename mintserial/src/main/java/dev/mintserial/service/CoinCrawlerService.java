@@ -1,25 +1,21 @@
 package dev.mintserial.service;
 
+import dev.mintserial.Crawling.CoinSourceCrawler;
+import dev.mintserial.Crawling.CrawledCoin;
 import dev.mintserial.entity.Coin;
+import dev.mintserial.entity.CoinPriceSnapshot;
+import dev.mintserial.repository.CoinPriceSnapshotRepository;
 import dev.mintserial.repository.CoinRepository;
-
-import org.openqa.selenium.By;
-import org.openqa.selenium.WebDriver;
-import org.openqa.selenium.WebElement;
-import org.openqa.selenium.chrome.ChromeDriver;
-import org.openqa.selenium.chrome.ChromeOptions;
-
-import org.openqa.selenium.support.ui.ExpectedConditions;
-import org.openqa.selenium.support.ui.WebDriverWait;
 
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
-import java.math.BigDecimal;
-import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 
 @Service
 public class CoinCrawlerService {
@@ -27,74 +23,99 @@ public class CoinCrawlerService {
     @Autowired
     private CoinRepository coinRepository;
 
-    public List<Coin> crawlAustraliaCoins() {
+    @Autowired
+    private CoinPriceSnapshotRepository snapshotRepository;
 
-        // Headless Chrome options
-        ChromeOptions options = new ChromeOptions();
-        options.addArguments("--headless=new");
-        options.addArguments("--disable-gpu");
-        options.addArguments("--no-sandbox");
+    private final Map<String, CoinSourceCrawler> crawlersByKey = new HashMap<>();
 
-        WebDriver driver = new ChromeDriver(options);
+    public CoinCrawlerService(List<CoinSourceCrawler> crawlers) {
+        for (CoinSourceCrawler c : crawlers) {
+            crawlersByKey.put(c.sourceKey(), c);
+        }
+    }
+
+    /**
+     * Crawl a target using a specific source adapter and persist results.
+     */
+    public List<Coin> crawl(String sourceKey, String target) {
+        if (sourceKey == null || sourceKey.isBlank()) {
+            throw new IllegalArgumentException("sourceKey is required");
+        }
+        CoinSourceCrawler crawler = crawlersByKey.get(sourceKey.trim());
+        if (crawler == null) {
+            throw new IllegalArgumentException("Unknown sourceKey: " + sourceKey);
+        }
+
+        LocalDateTime observedAt = LocalDateTime.now();
+        List<CrawledCoin> crawled = crawler.crawl(target, observedAt);
 
         try {
-
-            driver.get("https://coinstrail.com/catalog/australia");
-
-            // Wait for the coins container
-            WebDriverWait wait = new WebDriverWait(driver, Duration.ofSeconds(15));
-            wait.until(ExpectedConditions.visibilityOfElementLocated(
-                    By.cssSelector(".year-page__item")
-            ));
-
-            // Grab all coins
-            List<WebElement> coinsElements = driver.findElements(By.cssSelector(".year-page__item"));
-
             List<Coin> results = new ArrayList<>();
 
-            for (WebElement coinElement : coinsElements) {
+            for (CrawledCoin row : crawled) {
                 try {
-                    // Coin title
-                    String title = coinElement
-                            .findElement(By.cssSelector(".coin-card__title"))
-                            .getText();
+                    String sourceUrl = row.getSourceUrl();
+                    if (sourceUrl == null || sourceUrl.isBlank()) continue;
 
-                    // Coin price
-                    String rawPrice = coinElement
-                            .findElement(By.cssSelector(".row .right"))
-                            .getText();
-
-                    // Clean price string: "$25,000" -> "25000"
-                    String cleaned = rawPrice.replaceAll("[^0-9.]", "");
-                    BigDecimal price = cleaned.isEmpty() ? BigDecimal.ZERO : new BigDecimal(cleaned);
-
-                    // Optional: image URL
-                    String imageUrl = coinElement
-                            .findElement(By.cssSelector(".coin-card__img-item img"))
-                            .getAttribute("src");
-
-                    // Build entity
-                    Coin coin = new Coin();
-                    coin.setName(title);
-                    coin.setPrice(price);
-                    coin.setImageUrl(imageUrl);   // Add field to Coin if not already
-                    coin.setCrawledAt(LocalDateTime.now());
+                    Coin coin = upsertBySourceUrl(sourceUrl);
+                    coin.setSource(sourceKey);
+                    coin.setSourceUrl(sourceUrl);
+                    coin.setName(row.getName());
+                    coin.setYear(row.getYear() == null ? 0 : row.getYear());
+                    coin.setCountry(row.getCountry());
+                    coin.setMetal(row.getMetal());
+                    coin.setPrice(row.getPrice());
+                    coin.setImageUrl(row.getImageUrl());
+                    coin.setCrawledAt(observedAt);
 
                     results.add(coin);
-
-                } catch (Exception e) {
-                    // Skip coins if something fails
-                    System.out.println("Skipping a coin due to missing data: " + e.getMessage());
+                } catch (Exception ignored) {
+                    // Skip row if structure differs
                 }
             }
 
-            // Save to database
-            coinRepository.saveAll(results);
+            List<Coin> savedCoins = coinRepository.saveAll(results);
 
-            return results;
+            // Append price snapshots (time-series) with a small dedupe guard to avoid spamming identical points.
+            for (Coin coin : savedCoins) {
+                if (coin.getPrice() == null) continue;
 
-        } finally {
-            driver.quit();
+                // If the last snapshot is very recent and same price, skip
+                Optional<CoinPriceSnapshot> last = snapshotRepository.findTopByCoinOrderByObservedAtDesc(coin);
+                if (last.isPresent()) {
+                    CoinPriceSnapshot prev = last.get();
+                    boolean samePrice = prev.getPrice() != null && prev.getPrice().compareTo(coin.getPrice()) == 0;
+                    boolean recent = prev.getObservedAt() != null
+                            && prev.getObservedAt().isAfter(observedAt.minusHours(6));
+                    if (samePrice && recent) {
+                        continue;
+                    }
+                }
+
+                CoinPriceSnapshot snap = new CoinPriceSnapshot();
+                snap.setCoin(coin);
+                snap.setSource(coin.getSource());
+                snap.setKind("CATALOG");
+                // Prefer currency from adapter if we can infer it later; default to USD for now.
+                snap.setCurrency("USD");
+                snap.setPrice(coin.getPrice());
+                snap.setObservedAt(observedAt);
+                snapshotRepository.save(snap);
+            }
+
+            return savedCoins;
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to crawl " + sourceKey + " target=" + target + ": " + e.getMessage(), e);
         }
+    }
+
+    /** Backwards-compatible helper. */
+    public List<Coin> crawlCoinstrailCatalog(String countrySlug) {
+        return crawl("coinstrail", countrySlug);
+    }
+
+    private Coin upsertBySourceUrl(String sourceUrl) {
+        Optional<Coin> existing = coinRepository.findBySourceUrl(sourceUrl);
+        return existing.orElseGet(Coin::new);
     }
 }
